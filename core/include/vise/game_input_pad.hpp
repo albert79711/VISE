@@ -81,6 +81,20 @@ inline bool executable_memory(const void* address) noexcept
     return (info.Protect & execute) != 0u;
 }
 
+// Releases a COM-style GameInput object (IGameInputReading, IGameInputDevice):
+// QueryInterface, AddRef, Release are the first three vtable slots.
+inline void release_object(void* object) noexcept
+{
+    if (object == nullptr)
+        return;
+    void** const vtable = static_cast<void**>(read_pointer(object));
+    void* const release_slot = read_vtable_slot(vtable, 2u);
+    if (release_slot != nullptr && executable_memory(release_slot)) {
+        using ReleaseFn = uint32_t(WINAPI*)(void*);
+        reinterpret_cast<ReleaseFn>(release_slot)(object);
+    }
+}
+
 inline bool region_readable(const uint8_t* base, uint64_t size, uint64_t offset,
                             uint64_t bytes) noexcept
 {
@@ -291,11 +305,34 @@ inline bool read_game_input_pad(uint64_t image_base, GameInputPadState& out) noe
     using CurrentReadingFn = int32_t(WINAPI*)(void*, uint32_t, const void*, void**);
     const auto current = reinterpret_cast<CurrentReadingFn>(current_slot);
     constexpr uint32_t game_input_kind_gamepad = 0x00040000u;
+
+    // Lock onto the first gamepad device that answers, as the GameInput
+    // sample does: a null filter returns whichever device wrote last.
+    static SRWLOCK device_lock = SRWLOCK_INIT;
+    static void* device = nullptr;
+    AcquireSRWLockExclusive(&device_lock);
     void* reading = nullptr;
-    if (current(object, game_input_kind_gamepad, nullptr, &reading) < 0 || reading == nullptr)
+    if (current(object, game_input_kind_gamepad, device, &reading) < 0 ||
+        reading == nullptr) {
+        void* const disconnected = device;
+        device = nullptr;
+        ReleaseSRWLockExclusive(&device_lock);
+        game_input_detail::release_object(disconnected);
         return false;
+    }
 
     void** const reading_vtable = static_cast<void**>(game_input_detail::read_pointer(reading));
+    if (device == nullptr) {
+        void* const get_device_slot = game_input_detail::read_vtable_slot(reading_vtable, 6u);
+        if (get_device_slot != nullptr && game_input_detail::executable_memory(get_device_slot)) {
+            using GetDeviceFn = void(WINAPI*)(void*, void**);
+            void* found = nullptr;
+            reinterpret_cast<GetDeviceFn>(get_device_slot)(reading, &found);
+            if (found != nullptr)
+                device = found; // owned reference, released on disconnect
+        }
+    }
+
     bool ok = false;
     void* const gamepad_slot = game_input_detail::read_vtable_slot(reading_vtable, 22u);
     if (gamepad_slot != nullptr && game_input_detail::executable_memory(gamepad_slot)) {
@@ -324,11 +361,8 @@ inline bool read_game_input_pad(uint64_t image_base, GameInputPadState& out) noe
             ok = true;
         }
     }
-    void* const release_slot = game_input_detail::read_vtable_slot(reading_vtable, 2u);
-    if (release_slot != nullptr && game_input_detail::executable_memory(release_slot)) {
-        using ReleaseFn = uint32_t(WINAPI*)(void*);
-        reinterpret_cast<ReleaseFn>(release_slot)(reading);
-    }
+    game_input_detail::release_object(reading);
+    ReleaseSRWLockExclusive(&device_lock);
     return ok;
 }
 
